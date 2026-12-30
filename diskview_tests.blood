@@ -1,0 +1,72 @@
+namespace diskview
+
+priv fn node(name: str, parent: u64, bytes: u64, kind: Kind) -> Node {
+    Node { path: "/r/$name", name: name.clone(), parent, bytes, files: 1, newest: 5, kind }
+}
+
+test "human sizes" {
+    assert human(0) == "0 B"
+    assert human(1023) == "1023 B"
+    assert human(1024) == "1.0 KiB"
+    assert human(1536) == "1.5 KiB"
+    assert human(1_048_575) == "1023.9 KiB"
+    assert human(1_073_741_824) == "1.0 GiB"
+    assert human(std.u64.MAX) == "15.9 EiB"
+}
+
+test "classifies folders" {
+    assert kind_of("node_modules", "app", false) == .NodeModules
+    assert kind_of("target", "app", true) == .RustTarget
+    assert kind_of("target", "app", false) == .Plain
+    assert kind_of("yay", ".cache", false) == .Cache
+}
+
+test "rolls totals up and lists only outermost reclaimable folders" {
+    let nodes: Vec<Node> = [
+        node("", 0, 1, .Plain),
+        node("a", 0, 10, .NodeModules),
+        node("b", 1, 100, .NodeModules),
+        node("c", 0, 500, .Cache),
+    ]
+    roll_up(mut nodes)
+    assert nodes[0].bytes == 611
+    assert nodes[1].bytes == 110
+    assert nodes[0].files == 4
+    let spare = reclaimable(nodes)
+    assert spare.len() == 2
+    assert spare[0] == 3
+    assert spare[1] == 1
+}
+
+priv fn filled(n: u64, b: u8) -> Vec<u8> { Vec.filled(n, b) }
+
+test "scans real folders, counts hard links once and finds duplicates" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("diskview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(root, "a/node_modules"))?
+        let one = std.path.join(root, "a/one.bin")
+        std.sys.Fs.write(one, filled(2_000_000, 1))?
+        std.sys.Fs.write(std.path.join(root, "a/node_modules/copy.bin"), filled(2_000_000, 1))?
+        std.sys.Fs.write(std.path.join(root, "other.bin"), filled(2_000_000, 2))?
+        // Same length and same first 64 KiB as one.bin, but a different ending.
+        let near = filled(2_000_000, 1)
+        near[1_999_999] = 9
+        std.sys.Fs.write(std.path.join(root, "near.bin"), near)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(one), std.path.OsPath.from_str(std.path.join(root, "link.bin")))?
+        std.sys.Fs.symlink("a", std.path.join(root, "loop"))?
+
+        let t = scan(root, false)?
+        assert t.nodes.len() == 3
+        assert t.nodes[0].files == 6
+        assert t.big.len() == 4
+        assert t.unreadable == 0
+        assert reclaimable(t.nodes).len() == 1
+
+        let groups = find_dupes(t.big)
+        assert groups.len() == 1
+        assert groups[0].paths.len() == 2
+        assert groups[0].wasted() == 2_000_000
+    }
+}

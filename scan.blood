@@ -1,0 +1,189 @@
+namespace diskview
+
+/// Files at least this long are kept for the "largest files" and duplicate reports.
+pub const BIG_FILE: u64 = 1_048_576
+
+/// Why a folder can usually be regenerated.
+@derive(Copy, Eq)
+pub enum Kind {
+    Plain
+    NodeModules
+    RustTarget
+    PythonEnv
+    PythonCache
+    Cache
+}
+
+/// One large regular file.
+pub struct FileRef {
+    pub path: str
+    pub len: u64
+    pub disk: u64
+}
+
+/// One folder. A parent always sits before its children in `Tree.nodes`.
+pub struct Node {
+    pub path: str
+    pub name: str
+    pub parent: u64
+    pub bytes: u64
+    pub files: u64
+    /// Newest file change below this folder, in Unix seconds (0 when it holds no files).
+    pub newest: i64
+    pub kind: Kind
+}
+
+/// A finished scan.
+pub struct Tree {
+    pub nodes: Vec<Node>
+    pub big: Vec<FileRef>
+    pub unreadable: u64
+    pub other_fs: u64
+}
+
+priv struct SubDir {
+    name: str
+    disk: u64
+    dev: u64
+}
+
+/// A file with several names, counted once for the whole scan.
+priv struct Linked {
+    key: str
+    file: FileRef
+}
+
+priv struct DirScan {
+    disk: u64 = 0
+    files: u64 = 0
+    newest: i64 = 0
+    subdirs: Vec<SubDir> = []
+    linked: Vec<Linked> = []
+    big: Vec<FileRef> = []
+    unreadable: u64 = 0
+    cargo: bool = false
+    pyvenv: bool = false
+}
+
+/// Bytes really allocated on disk, as `du` counts them.
+priv fn disk_bytes(st: std.sys.CStat) -> u64 {
+    let blocks = std.sys.stat_blocks(st)
+    if blocks > 0 { blocks.to_u64() * 512 } else { 0 }
+}
+
+priv fn add_file(mut out: DirScan, path: str, st: std.sys.CStat, regular: bool) {
+    out.files += 1
+    let changed = std.sys.stat_mtime(st).sec
+    if changed > out.newest { out.newest = changed }
+    let size = std.sys.stat_size(st)
+    let file = FileRef { path: path.clone(), len: if size > 0 { size.to_u64() } else { 0 }, disk: disk_bytes(st) }
+    if std.sys.stat_nlink(st) > 1 {
+        let key = "${std.sys.stat_dev(st)}:${std.sys.stat_ino(st)}"
+        out.linked.push(Linked { key, file })
+        return
+    }
+    out.disk += file.disk
+    if regular && file.len >= BIG_FILE { out.big.push(file) }
+}
+
+/// Lists one folder. Anything that cannot be read is counted, never hidden.
+priv fn scan_dir(path: str) -> DirScan needs { std.os.Libc } {
+    let out = DirScan {}
+    let listing = try { std.os.list_dir_lossless(path)? } catch {
+        std.os.Errno { .. } => {
+            out.unreadable += 1
+            return out
+        }
+    }
+    for e in listing.entries {
+        let full = std.path.join(path, e.name)
+        let st = try { std.os.lstat(full)? } catch {
+            std.os.Errno { .. } => {
+                out.unreadable += 1
+                continue
+            }
+        }
+        if e.kind is .Dir {
+            out.subdirs.push(SubDir { name: e.name.clone(), disk: disk_bytes(st), dev: std.sys.stat_dev(st) })
+        } else {
+            if e.name == "Cargo.toml" { out.cargo = true }
+            if e.name == "pyvenv.cfg" { out.pyvenv = true }
+            add_file(mut out, full, st, e.kind is .File)
+        }
+    }
+    // Names that are not UTF-8 cannot be shown or descended into, so report them as skipped.
+    out.unreadable += listing.invalid.len()
+    out
+}
+
+/// Classifies a folder by its name and its parent.
+pub fn kind_of(name: str, parent_name: str, beside_cargo: bool) -> Kind {
+    if name == "node_modules" { return .NodeModules }
+    if name == "target" && beside_cargo { return .RustTarget }
+    if name == "__pycache__" { return .PythonCache }
+    if parent_name == ".cache" { return .Cache }
+    .Plain
+}
+
+/// Scans `root` one level at a time, reading the folders of each level in parallel.
+pub fn scan(root: str, cross: bool) -> Tree needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let st = std.os.lstat(root)?
+    let root_dev = std.sys.stat_dev(st)
+    let tree = Tree { nodes: [], big: [], unreadable: 0, other_fs: 0 }
+    tree.nodes.push(Node {
+        path: root.clone(), name: root.clone(), parent: 0, bytes: disk_bytes(st), files: 0, newest: 0, kind: .Plain,
+    })
+    let seen: Set<str> = Set.new()
+    let first: u64 = 0
+    while first < tree.nodes.len() {
+        let end = tree.nodes.len()
+        let paths: Vec<str> = []
+        for i in first..end { paths.push(tree.nodes[i].path.clone()) }
+        let found = std.tasks.par_map_dynamic(paths.view_of(), 16) { p => scan_dir(p) }
+        let at = first
+        for d in move found {
+            tree.nodes[at].bytes += d.disk
+            tree.nodes[at].files += d.files
+            tree.nodes[at].newest = d.newest
+            if d.pyvenv { tree.nodes[at].kind = .PythonEnv }
+            tree.unreadable += d.unreadable
+            for f in d.big { tree.big.push(f.clone()) }
+            for l in d.linked {
+                if seen.insert(l.key.clone()) {
+                    tree.nodes[at].bytes += l.file.disk
+                    if l.file.len >= BIG_FILE { tree.big.push(l.file.clone()) }
+                }
+            }
+            for s in d.subdirs {
+                if s.dev != root_dev && !cross {
+                    tree.other_fs += 1
+                    continue
+                }
+                let kind = kind_of(s.name, tree.nodes[at].name, d.cargo)
+                let child = std.path.join(tree.nodes[at].path, s.name)
+                tree.nodes.push(Node {
+                    path: child, name: s.name.clone(), parent: at, bytes: s.disk, files: 0, newest: 0, kind,
+                })
+            }
+            at += 1
+        }
+        first = end
+    }
+    roll_up(mut tree.nodes)
+    tree
+}
+
+/// Adds every folder's totals to its parent, deepest first.
+pub fn roll_up(mut nodes: Vec<Node>) {
+    let i = nodes.len()
+    while i > 1 {
+        i -= 1
+        let parent = nodes[i].parent
+        let bytes = nodes[i].bytes
+        let files = nodes[i].files
+        let newest = nodes[i].newest
+        nodes[parent].bytes += bytes
+        nodes[parent].files += files
+        if newest > nodes[parent].newest { nodes[parent].newest = newest }
+    }
+}

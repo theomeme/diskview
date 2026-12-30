@@ -1,0 +1,46 @@
+namespace diskview
+
+/// Shows what is using disk space. It only reads: nothing is ever deleted or changed.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(positional: true, help: "Folder to scan", default: ".")
+    path: str,
+    @cli.Command(short: "n", help: "How many rows to show in each section", default: "10")
+    top: u64,
+    @cli.Command(short: "d", help: "Also find identical files of 1 MiB or more (reads their contents)")
+    dupes: bool,
+    @cli.Command(help: "Include other filesystems and btrfs subvolumes")
+    cross: bool,
+}
+
+priv fn run(a: Args) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(a.path)?
+    if !(std.sys.Fs.stat(root)?.kind is .Dir) {
+        std.sys.Stdio.eprintln("diskview: not a folder: ${a.path}")
+        return 2
+    }
+    let t = try { scan(root, a.cross)? } catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("diskview: cannot scan ${a.path} (errno $code)")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out(render(t, a.top, std.sys.Clock.wall().ns / 1_000_000_000))?
+    if a.dupes { std.sys.Stdio.write_out(render_dupes(root, find_dupes(t.big), a.top))? }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        try {
+            run(cli.parse_versioned<Args>("diskview", "0.1.0", std.os.args())?)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                if kind is .BrokenPipe { return 0 }
+                std.sys.Stdio.eprintln("diskview: $path: $kind")
+                1
+            },
+            u => cli.report(u),
+        }
+    }
+}

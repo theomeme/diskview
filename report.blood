@@ -1,0 +1,134 @@
+namespace diskview
+
+const DAY: i64 = 86_400
+const BAR: u64 = 20
+
+/// `1536` becomes `1.5 KiB`.
+pub fn human(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let units: Vec<str> = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let unit: u64 = 0
+    let scale: u64 = 1024
+    while bytes / scale >= 1024 && unit + 1 < units.len() {
+        scale *= 1024
+        unit += 1
+    }
+    let whole = bytes / scale
+    let tenth = (bytes % scale) * 10 / scale
+    "$whole.$tenth ${units[unit]}"
+}
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Plain => "folder",
+        .NodeModules => "node_modules",
+        .RustTarget => "Rust target",
+        .PythonEnv => "Python venv",
+        .PythonCache => "Python cache",
+        .Cache => "app cache",
+    }
+}
+
+/// Makes a path safe to print: a file name can hold terminal control codes.
+priv fn shown(root: str, path: str) -> str {
+    let rel = if path == root { path.clone() } else { std.path.relative(root, path) }
+    std.path.OsPath.from_str(rel).display_safe()
+}
+
+priv fn size_col(bytes: u64) -> str {
+    let s = ""
+    std.text.push_pad_start(mut s, human(bytes), 10, std.text.Char(32))
+    s
+}
+
+priv fn bar(part: u64, whole: u64) -> str {
+    let full = if whole == 0 { 0 } else { std.num.min(part / (whole / BAR + 1), BAR) }
+    let s = ""
+    for i in 0..BAR { s.push(if i < full { "█" } else { "░" }) }
+    s
+}
+
+/// The indices of `parent`'s direct subfolders, largest first.
+priv fn children(nodes: Vec<Node>, parent: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 1..nodes.len() { if nodes[i].parent == parent { out.push(i) } }
+    out.sort_by { a, b => nodes[b].bytes.cmp(nodes[a].bytes) }
+    out
+}
+
+/// Outermost folders that can be regenerated, largest first.
+pub fn reclaimable(nodes: Vec<Node>) -> Vec<u64> {
+    let inside: Vec<bool> = Vec.filled(nodes.len(), false)
+    let out: Vec<u64> = []
+    for i in 1..nodes.len() {
+        let above = inside[nodes[i].parent]
+        let own = nodes[i].kind != .Plain
+        inside[i] = above || own
+        if own && !above { out.push(i) }
+    }
+    out.sort_by { a, b => nodes[b].bytes.cmp(nodes[a].bytes) }
+    out
+}
+
+priv fn age(newest: i64, now: i64) -> str {
+    if newest == 0 { return "empty" }
+    let days = if now > newest { (now - newest) / DAY } else { 0 }
+    if days == 0 { "changed today" } else { "unchanged for ${days}d" }
+}
+
+/// Renders the folder, reclaimable and file sections.
+pub fn render(t: Tree, top: u64, now: i64) -> str {
+    let root = t.nodes[0].path.clone()
+    let total = t.nodes[0].bytes
+    let o = "\n${shown(root, root)}\n"
+    o.push("${human(total)} on disk in ${t.nodes[0].files} files and ${t.nodes.len()} folders\n")
+
+    o.push("\nLargest folders\n")
+    let kids = children(t.nodes, 0)
+    for k in 0..std.num.min(top, kids.len()) {
+        let n = kids[k]
+        o.push("${size_col(t.nodes[n].bytes)}  ${bar(t.nodes[n].bytes, total)}  ${shown(root, t.nodes[n].path)}\n")
+        let inner = children(t.nodes, n)
+        for j in 0..std.num.min(3, inner.len()) {
+            let m = inner[j]
+            // Only show a subfolder that explains a real part of its parent.
+            if t.nodes[m].bytes == 0 || t.nodes[m].bytes < t.nodes[n].bytes / 10 { break }
+            o.push("${size_col(t.nodes[m].bytes)}  ${bar(t.nodes[m].bytes, total)}    ${shown(root, t.nodes[m].path)}\n")
+        }
+    }
+
+    let spare = reclaimable(t.nodes)
+    let sum: u64 = 0
+    for i in spare { sum += t.nodes[i].bytes }
+    o.push("\nCaches and build folders: ${human(sum)} in ${spare.len()} places (check before deleting)\n")
+    for k in 0..std.num.min(top, spare.len()) {
+        let n = spare[k]
+        o.push("${size_col(t.nodes[n].bytes)}  ${shown(root, t.nodes[n].path)}  [${t.nodes[n].kind.label()}, ${age(t.nodes[n].newest, now)}]\n")
+    }
+
+    o.push("\nLargest files (1 MiB or more)\n")
+    let order: Vec<u64> = []
+    for i in 0..t.big.len() { order.push(i) }
+    order.sort_by { a, b => t.big[b].disk.cmp(t.big[a].disk) }
+    for k in 0..std.num.min(top, order.len()) {
+        let f = order[k]
+        o.push("${size_col(t.big[f].disk)}  ${shown(root, t.big[f].path)}\n")
+    }
+
+    if t.unreadable > 0 { o.push("\nNot counted: ${t.unreadable} items that could not be read\n") }
+    if t.other_fs > 0 { o.push("\nNot counted: ${t.other_fs} folders on other filesystems or subvolumes (use --cross)\n") }
+    o
+}
+
+/// Renders the duplicate section.
+pub fn render_dupes(root: str, groups: Vec<DupeGroup>, top: u64) -> str {
+    let sum: u64 = 0
+    for g in groups { sum += g.wasted() }
+    let o = "\nDuplicate files: up to ${human(sum)} in extra copies, ${groups.len()} groups\n"
+    o.push("(copies made with reflinks on btrfs may already share this space)\n")
+    for k in 0..std.num.min(top, groups.len()) {
+        o.push("${size_col(groups[k].wasted())}  ${groups[k].paths.len()} copies of ${human(groups[k].len)}\n")
+        for p in groups[k].paths { o.push("              ${shown(root, p)}\n") }
+    }
+    o
+}

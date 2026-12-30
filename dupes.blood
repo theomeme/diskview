@@ -1,0 +1,87 @@
+namespace diskview
+
+const HEAD: u64 = 65_536
+const CHUNK: u64 = 1_048_576
+
+/// Files with identical contents.
+pub struct DupeGroup {
+    pub len: u64
+    pub paths: Vec<str>
+}
+
+/// Space the extra copies take (an upper bound: reflinked copies already share blocks).
+pub fn DupeGroup.wasted(g: DupeGroup) -> u64 { g.len * (g.paths.len() - 1) }
+
+/// Hashes up to `limit` bytes of `path`; `.None` when it cannot be read in full.
+priv fn digest(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let h = std.hash.Blake3.new()
+        let buf = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < limit {
+            buf.clear()
+            let n = std.sys.Fs.read_at(fd, at, std.num.min(CHUNK, limit - at), mut buf)?
+            if n == 0 { return .None }
+            h.update(buf.view_of())
+            at += n
+        }
+        .Some(std.enc.hex_str(h.finish()))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Splits candidates into groups whose first `limit` bytes match, dropping singletons.
+priv fn regroup(files: Vec<FileRef>, limit: u64) -> Vec<Vec<FileRef>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let keys = std.tasks.par_map_dynamic(files.view_of(), 1) { f =>
+        match digest(f.path, std.num.min(limit, f.len)) {
+            .Some(d) => "${f.len}:$d",
+            .None => "",
+        }
+    }
+    let slots: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<FileRef>> = []
+    for i in 0..files.len() {
+        if keys[i].is_empty() { continue }
+        if slots.lookup(keys[i]) is .Some(at) {
+            groups[at].push(files[i].clone())
+        } else {
+            slots.insert(keys[i].clone(), groups.len())
+            groups.push([files[i].clone()])
+        }
+    }
+    let out: Vec<Vec<FileRef>> = []
+    for g in groups { if g.len() > 1 { out.push(g.clone()) } }
+    out
+}
+
+/// Files that share a length with another file.
+priv fn same_length(files: Vec<FileRef>) -> Vec<FileRef> {
+    let counts: Map<u64, u64> = Map.new()
+    for f in files { counts.insert(f.len, (counts.lookup(f.len) ?? 0) + 1) }
+    let out: Vec<FileRef> = []
+    for f in files { if (counts.lookup(f.len) ?? 0) > 1 { out.push(f.clone()) } }
+    out
+}
+
+priv fn flatten(groups: Vec<Vec<FileRef>>) -> Vec<FileRef> {
+    let out: Vec<FileRef> = []
+    for g in groups { for f in g { out.push(f.clone()) } }
+    out
+}
+
+/// Finds identical files: same length, then same first 64 KiB, then same full contents.
+pub fn find_dupes(files: Vec<FileRef>) -> Vec<DupeGroup> needs { std.sys.Fs, std.tasks.Tasks } {
+    let likely = flatten(regroup(same_length(files), HEAD))
+    let out: Vec<DupeGroup> = []
+    for g in regroup(likely, std.u64.MAX) {
+        let paths: Vec<str> = []
+        for f in g { paths.push(f.path.clone()) }
+        paths.sort()
+        out.push(DupeGroup { len: g[0].len, paths })
+    }
+    out.sort_by { a, b => b.wasted().cmp(a.wasted()) }
+    out
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "diskview"
+    version: "0.1.0"
+    entry: "diskview.main"
+    // Block counts and inode numbers come from libc `lstat`.
+    ffi: Ffi {}
+}
