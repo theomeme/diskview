@@ -11,6 +11,7 @@ pub enum Kind {
     RustTarget
     PythonEnv
     PythonCache
+    XcodeBuild
     Cache
 }
 
@@ -116,12 +117,13 @@ priv fn scan_dir(path: str) -> DirScan needs { std.os.Libc } {
     out
 }
 
-/// Classifies a folder by its name and its parent.
-pub fn kind_of(name: str, parent_name: str, beside_cargo: bool) -> Kind {
+/// Classifies a folder by its name and its parent's full path.
+pub fn kind_of(name: str, parent_path: str, beside_cargo: bool) -> Kind {
     if name == "node_modules" { return .NodeModules }
     if name == "target" && beside_cargo { return .RustTarget }
     if name == "__pycache__" { return .PythonCache }
-    if parent_name == ".cache" { return .Cache }
+    if name == "DerivedData" && parent_path.ends_with("/Library/Developer/Xcode") { return .XcodeBuild }
+    if parent_path.ends_with("/.cache") || parent_path.ends_with("/Library/Caches") { return .Cache }
     .Plain
 }
 
@@ -159,7 +161,7 @@ pub fn scan(root: str, cross: bool) -> Tree needs { std.os.Libc, std.tasks.Tasks
                     tree.other_fs += 1
                     continue
                 }
-                let kind = kind_of(s.name, tree.nodes[at].name, d.cargo)
+                let kind = kind_of(s.name, tree.nodes[at].path, d.cargo)
                 let child = std.path.join(tree.nodes[at].path, s.name)
                 tree.nodes.push(Node {
                     path: child, name: s.name.clone(), parent: at, bytes: s.disk, files: 0, newest: 0, kind,

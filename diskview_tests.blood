@@ -15,10 +15,17 @@ test "human sizes" {
 }
 
 test "classifies folders" {
-    assert kind_of("node_modules", "app", false) == .NodeModules
-    assert kind_of("target", "app", true) == .RustTarget
-    assert kind_of("target", "app", false) == .Plain
-    assert kind_of("yay", ".cache", false) == .Cache
+    assert kind_of("node_modules", "/r/app", false) == .NodeModules
+    assert kind_of("target", "/r/app", true) == .RustTarget
+    assert kind_of("target", "/r/app", false) == .Plain
+    assert kind_of("yay", "/home/u/.cache", false) == .Cache
+}
+
+test "classifies macOS folders" {
+    assert kind_of("Homebrew", "/Users/u/Library/Caches", false) == .Cache
+    assert kind_of("Homebrew", "/Users/u/work/Caches", false) == .Plain
+    assert kind_of("DerivedData", "/Users/u/Library/Developer/Xcode", false) == .XcodeBuild
+    assert kind_of("DerivedData", "/Users/u/work", false) == .Plain
 }
 
 test "rolls totals up and lists only outermost reclaimable folders" {

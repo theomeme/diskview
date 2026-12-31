@@ -25,6 +25,7 @@ pub fn Kind.label(k: Kind) -> str {
         .RustTarget => "Rust target",
         .PythonEnv => "Python venv",
         .PythonCache => "Python cache",
+        .XcodeBuild => "Xcode builds",
         .Cache => "app cache",
     }
 }
